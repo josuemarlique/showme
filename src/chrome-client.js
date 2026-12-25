@@ -560,15 +560,6 @@ function setHandoffSuperseded(visible) {
 // the shutdown names its reason and each one gets its own line - a page told "Showme was updated"
 // after a deliberate stop is being told something false. An unnamed reason (SIGTERM, or any
 // caller that names none) claims neither.
-// Both shutdown events carry the reason the same way, so both render from one rule.
-function shutdownEventReason(event) {
-  try {
-    return String(JSON.parse(event?.data || "{}").reason || "");
-  } catch {
-    return "";
-  }
-}
-
 function chromeOutdatedCopy(reason) {
   if (reason === "upgrade") return "Showme was updated. This page is running the previous version.";
   if (reason === "local-build") {
@@ -1206,7 +1197,7 @@ async function submitQueuedOnce() {
     if (response.status === 409) {
       const data = await response.json().catch(() => null);
       // The session already ended before this batch arrived - most likely this chrome missed the
-      // SSE `ended` event (a dropped connection). Go read-only now instead of leaving Send enabled
+      // live `ended` event (a dropped connection). Go read-only now instead of leaving Send enabled
       // for another attempt that will be refused the same way.
       if (data?.status === "ended") {
         endAfterSubmit = false;
@@ -2976,7 +2967,7 @@ chatComposer.addEventListener("drop", (event) => {
   chatAttachmentController.rejectUnsupported(files);
 });
 // A file drop that misses the composer must not navigate the chrome away from
-// the session (losing chips, uploads, and the SSE connection). Text drags stay
+// the session (losing chips, uploads, and the live connection). Text drags stay
 // untouched so dropping text into the textarea keeps working.
 document.addEventListener("dragover", (event) => {
   if (Array.from(event.dataTransfer?.types || []).includes("Files")) event.preventDefault();
@@ -3061,27 +3052,70 @@ frame.addEventListener("load", () => {
 
 initializeLayoutGate();
 
-const events = new EventSource("/events/" + key);
-events.addEventListener("reload", () => {
-  resetFrame().then((reloaded) => {
-    if (reloaded) refreshWhiteboardSource();
+// What the server can tell an open review page, whichever transport carries it.
+/** @type {Record<string, (data: any) => any>} */
+const liveHandlers = {
+  reload: () =>
+    resetFrame().then((reloaded) => {
+      if (reloaded) refreshWhiteboardSource();
+    }),
+  "chrome-reload": ({ reason }) => reloadAfterServerRestart(reason || ""),
+  // The replacement server serves a different artifact's review. This page keeps working against
+  // it; it is only running the previous version of the chrome, which is the user's to act on.
+  "chrome-outdated": ({ reason }) => setChromeOutdated(true, reason || ""),
+  "agent-reply": ({ text }) => {
+    addChat("agent", text);
+    noteAgentReply(text);
+  },
+  "chat-sync": ({ chat }) => syncChat(chat || []),
+  "agent-presence": ({ state }) => setAgentPresence(state),
+  "layout-warnings": ({ warnings }) => setLayoutWarnings(warnings || []),
+  ended: () => markSessionEnded(),
+};
+
+const LIVE_RECONNECT_DELAYS_MS = [500, 1000, 2000, 4000];
+let liveSocketEverOpened = false;
+let liveReconnectAttempt = 0;
+
+// Live updates use a WebSocket because browsers allow only six ordinary HTTP connections to one
+// address, shared by every tab. An EventSource holds one for as long as its page is open, so with
+// six reviews open a seventh never loaded. WebSockets are counted separately, in the hundreds.
+function connectLiveUpdates() {
+  const scheme = location.protocol === "https:" ? "wss://" : "ws://";
+  const socket = new WebSocket(scheme + location.host + "/events/" + key);
+  socket.addEventListener("open", () => {
+    liveSocketEverOpened = true;
+    liveReconnectAttempt = 0;
+    // A reconnecting page may have missed updates while it was away.
+    refreshLayoutWarnings();
   });
-});
-events.addEventListener("chrome-reload", (event) => reloadAfterServerRestart(shutdownEventReason(event)));
-// The replacement server serves a different artifact's review. This page keeps working against
-// it; it is only running the previous version of the chrome, which is the user's to act on.
-events.addEventListener("chrome-outdated", (event) => setChromeOutdated(true, shutdownEventReason(event)));
-events.addEventListener("agent-reply", (event) => {
-  const text = JSON.parse(event.data).text;
-  addChat("agent", text);
-  noteAgentReply(text);
-});
-events.addEventListener("chat-sync", (event) => syncChat(JSON.parse(event.data).chat || []));
-events.addEventListener("agent-presence", (event) => setAgentPresence(JSON.parse(event.data).state));
-events.addEventListener("layout-warnings", (event) => setLayoutWarnings(JSON.parse(event.data).warnings || []));
-events.addEventListener("ended", () => markSessionEnded());
-// A reconnecting stream means this chrome may have missed updates while it was away.
-events.addEventListener("open", () => refreshLayoutWarnings());
+  socket.addEventListener("message", (message) => {
+    const { event, data } = JSON.parse(message.data);
+    return liveHandlers[event]?.(data);
+  });
+  // Unlike an EventSource, a WebSocket never reconnects by itself.
+  socket.addEventListener("close", () => {
+    if (!liveSocketEverOpened) {
+      connectLiveStream();
+      return;
+    }
+    const delay = LIVE_RECONNECT_DELAYS_MS[Math.min(liveReconnectAttempt, LIVE_RECONNECT_DELAYS_MS.length - 1)];
+    liveReconnectAttempt += 1;
+    setTimeout(connectLiveUpdates, delay);
+  });
+}
+
+// A page whose very first WebSocket is refused is somewhere that cannot carry one, such as behind
+// a proxy that does not forward upgrades. The event stream still works there, within the six.
+function connectLiveStream() {
+  const stream = new EventSource("/events/" + key);
+  for (const [event, handle] of Object.entries(liveHandlers)) {
+    stream.addEventListener(event, (message) => handle(JSON.parse(message.data)));
+  }
+  stream.addEventListener("open", () => refreshLayoutWarnings());
+}
+
+connectLiveUpdates();
 
 applySheetState();
 render();
@@ -3091,7 +3125,7 @@ renderWarnings();
 initialChat.forEach((item) => addChat(item.role, item.text));
 retiredDrafts.forEach((text) => renderRetiredDraft(text));
 setAgentPresence("waiting");
-// The session already ended before this page (re)loaded, so there is no future SSE `ended` event
+// The session already ended before this page (re)loaded, so there is no future live `ended` event
 // to wait for - start read-only instead of looking live until a Send gets silently refused.
 if (sessionData.initialEnded) markSessionEnded();
 

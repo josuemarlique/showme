@@ -22,6 +22,10 @@ await esbuild.build({
   },
   define: {
     "process.env.SHOWME_BUILD_VERSION": JSON.stringify(packageJson.version),
+    // `ws` probes for two optional native add-ons a cloned plugin never has. These are its own
+    // documented off switches; inlining them drops the probes from the bundle.
+    "process.env.WS_NO_BUFFER_UTIL": '"1"',
+    "process.env.WS_NO_UTF_8_VALIDATE": '"1"',
   },
 });
 

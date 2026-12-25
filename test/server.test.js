@@ -3045,7 +3045,7 @@ test("/chrome-client.js serves the extracted chrome client script", async () => 
     assert.equal(res.status, 200);
     assert.match(res.headers.get("content-type") || "", /application\/javascript/);
     assert.match(body, /const sessionData/);
-    assert.match(body, /new EventSource\("\/events\/" \+ key\)/);
+    assert.match(body, /new WebSocket\(scheme \+ location\.host \+ "\/events\/" \+ key\)/);
   } finally {
     await server.close();
     await rm(dir, { recursive: true, force: true });
