@@ -53,7 +53,8 @@ async function createChromeHarness({
   const postedToFrame = [];
   const postedToWhiteboard = [];
   const inlineWhiteboards = [];
-  const eventSources = [];
+  const liveSockets = [];
+  const eventStreams = [];
   const windowListeners = new Map();
   const documentListeners = new Map();
   const elements = new Map();
@@ -283,6 +284,8 @@ async function createChromeHarness({
     ...(fakeClock ? { Date: { now: () => clockNow, parse: Date.parse } } : {}),
     fetch: harnessFetch,
     location: {
+      protocol: "http:",
+      host: "127.0.0.1:4387",
       reload() {
         reloadCount += 1;
       },
@@ -299,7 +302,18 @@ async function createChromeHarness({
       constructor(url) {
         this.url = url;
         this.listeners = new Map();
-        eventSources.push(this);
+        eventStreams.push(this);
+      }
+
+      addEventListener(type, handler) {
+        this.listeners.set(type, handler);
+      }
+    },
+    WebSocket: class FakeWebSocket {
+      constructor(url) {
+        this.url = url;
+        this.listeners = new Map();
+        liveSockets.push(this);
       }
 
       addEventListener(type, handler) {
@@ -409,9 +423,12 @@ async function createChromeHarness({
       source.parent = source;
       return { source, posted };
     },
-    eventSource() {
-      assert.equal(eventSources.length, 1);
-      return eventSources[0];
+    liveSockets,
+    eventStreams,
+    // Delivers one server event the way the real socket does, and returns the handler's result so
+    // a test can await the work it started.
+    sendLiveEvent(event, data = {}) {
+      return liveSockets.at(-1).listeners.get("message")({ data: JSON.stringify({ event, data }) });
     },
     sendFrameMessage(data) {
       const handlers = windowListeners.get("message") || [];
@@ -606,7 +623,7 @@ test("stale re-handshake responses cannot overwrite a newer load", async () => {
   });
 
   await flushPromises();
-  chrome.eventSource().listeners.get("reload")();
+  chrome.sendLiveEvent("reload");
   await flushPromises();
   await flushPromises();
 
@@ -709,9 +726,7 @@ test("chrome client scrolls new chat bubbles into view above queued prompts", as
   assert.equal(panelScroll.scrollTop, 1800);
 
   panelScroll.scrollTop = 640;
-  chrome.eventSource().listeners.get("agent-reply")({
-    data: JSON.stringify({ text: "I updated the title." }),
-  });
+  chrome.sendLiveEvent("agent-reply", { text: "I updated the title." });
 
   const bubble = chrome.element("chatLog").lastAppendedChild;
   assert.equal(bubble.scrolledIntoView.block, "nearest");
@@ -1694,8 +1709,8 @@ test("the warning button hides at zero and shows a deduplicated unresolved count
 
   assert.equal(chrome.element("warningsWrap").hidden, true, "no button without unresolved work");
 
-  chrome.eventSource().listeners.get("layout-warnings")({
-    data: JSON.stringify({ warnings: [warningPayload(), warningPayload({ id: "w2", selector: "p" })] }),
+  chrome.sendLiveEvent("layout-warnings", {
+    warnings: [warningPayload(), warningPayload({ id: "w2", selector: "p" })],
   });
 
   assert.equal(chrome.element("warningsWrap").hidden, false);
@@ -1704,8 +1719,8 @@ test("the warning button hides at zero and shows a deduplicated unresolved count
   assert.equal(chrome.warningRows().length, 2);
 
   // The same warnings arriving again must not inflate anything.
-  chrome.eventSource().listeners.get("layout-warnings")({
-    data: JSON.stringify({ warnings: [warningPayload(), warningPayload({ id: "w2", selector: "p" })] }),
+  chrome.sendLiveEvent("layout-warnings", {
+    warnings: [warningPayload(), warningPayload({ id: "w2", selector: "p" })],
   });
   assert.equal(chrome.element("warningsCount").textContent, "2");
   assert.equal(chrome.warningRows().length, 2);
@@ -1713,13 +1728,11 @@ test("the warning button hides at zero and shows a deduplicated unresolved count
 
 test("resolved warnings drop out of the active count and hide the button", async () => {
   const chrome = await createChromeHarness();
-  const source = chrome.eventSource().listeners.get("layout-warnings");
-
-  source({ data: JSON.stringify({ warnings: [warningPayload()] }) });
+  chrome.sendLiveEvent("layout-warnings", { warnings: [warningPayload()] });
   assert.equal(chrome.element("warningsWrap").hidden, false);
 
-  source({
-    data: JSON.stringify({ warnings: [warningPayload({ status: "resolved", active: false, selectable: false })] }),
+  chrome.sendLiveEvent("layout-warnings", {
+    warnings: [warningPayload({ status: "resolved", active: false, selectable: false })],
   });
   assert.equal(chrome.element("warningsWrap").hidden, true);
   assert.equal(chrome.element("warningsCount").textContent, "0");
@@ -1727,9 +1740,7 @@ test("resolved warnings drop out of the active count and hide the button", async
 
 test("nothing is selected by default and Select all is an explicit action", async () => {
   const chrome = await createChromeHarness();
-  chrome.eventSource().listeners.get("layout-warnings")({
-    data: JSON.stringify({ warnings: [warningPayload(), warningPayload({ id: "w2" })] }),
-  });
+  chrome.sendLiveEvent("layout-warnings", { warnings: [warningPayload(), warningPayload({ id: "w2" })] });
 
   assert.equal(chrome.element("warningsSelectAll").checked, false);
   assert.equal(chrome.element("warningsSelected").textContent, "None selected");
@@ -1752,8 +1763,8 @@ test("warning fixes stay queueable while the agent is working", async () => {
       return { ok: true, json: async () => ({ warnings: [warningPayload()], prompt: null }) };
     },
   });
-  chrome.eventSource().listeners.get("agent-presence")({ data: JSON.stringify({ state: "working" }) });
-  chrome.eventSource().listeners.get("layout-warnings")({ data: JSON.stringify({ warnings: [warningPayload()] }) });
+  chrome.sendLiveEvent("agent-presence", { state: "working" });
+  chrome.sendLiveEvent("layout-warnings", { warnings: [warningPayload()] });
 
   const [row] = chrome.warningRows();
   row.children[0].checked = true;
@@ -1788,8 +1799,8 @@ test("queueing a selected subset produces exactly one ordinary prompt with only 
       };
     },
   });
-  chrome.eventSource().listeners.get("layout-warnings")({
-    data: JSON.stringify({ warnings: [warningPayload(), warningPayload({ id: "w2", selector: "p" })] }),
+  chrome.sendLiveEvent("layout-warnings", {
+    warnings: [warningPayload(), warningPayload({ id: "w2", selector: "p" })],
   });
 
   const [first] = chrome.warningRows();
@@ -1846,9 +1857,7 @@ test("a stale queued layout prompt remains available for user re-decision", asyn
       return { ok: true, json: async () => ({}) };
     },
   });
-  chrome.eventSource().listeners.get("layout-warnings")({
-    data: JSON.stringify({ warnings: [warningPayload()] }),
-  });
+  chrome.sendLiveEvent("layout-warnings", { warnings: [warningPayload()] });
 
   const [row] = chrome.warningRows();
   row.children[0].checked = true;
@@ -1870,9 +1879,7 @@ test("dismissing a warning asks the server and never clears it locally on failur
       return { ok: false, json: async () => ({}) };
     },
   });
-  chrome.eventSource().listeners.get("layout-warnings")({
-    data: JSON.stringify({ warnings: [warningPayload()] }),
-  });
+  chrome.sendLiveEvent("layout-warnings", { warnings: [warningPayload()] });
 
   const [row] = chrome.warningRows();
   const dismiss = row.children[1].children.at(-1).children.at(-1);
@@ -1885,9 +1892,7 @@ test("dismissing a warning asks the server and never clears it locally on failur
 
 test("Reveal asks the artifact iframe to highlight the affected element", async () => {
   const chrome = await createChromeHarness();
-  chrome.eventSource().listeners.get("layout-warnings")({
-    data: JSON.stringify({ warnings: [warningPayload({ selector: "p#copy" })] }),
-  });
+  chrome.sendLiveEvent("layout-warnings", { warnings: [warningPayload({ selector: "p#copy" })] });
 
   const [row] = chrome.warningRows();
   const reveal = row.children[1].children.at(-1).children[0];
@@ -1900,9 +1905,7 @@ test("Reveal asks the artifact iframe to highlight the affected element", async 
 
 test("the drawer manages focus and closes on Escape", async () => {
   const chrome = await createChromeHarness();
-  chrome.eventSource().listeners.get("layout-warnings")({
-    data: JSON.stringify({ warnings: [warningPayload()] }),
-  });
+  chrome.sendLiveEvent("layout-warnings", { warnings: [warningPayload()] });
 
   assert.equal(chrome.element("warningsDrawer").hidden, true);
   chrome.element("warningsButton").click();
@@ -1918,9 +1921,7 @@ test("the drawer manages focus and closes on Escape", async () => {
 
 test("a click outside the drawer closes it", async () => {
   const chrome = await createChromeHarness();
-  chrome.eventSource().listeners.get("layout-warnings")({
-    data: JSON.stringify({ warnings: [warningPayload()] }),
-  });
+  chrome.sendLiveEvent("layout-warnings", { warnings: [warningPayload()] });
   chrome.element("warningsButton").click();
   assert.equal(chrome.element("warningsDrawer").hidden, false);
 
@@ -1930,9 +1931,7 @@ test("a click outside the drawer closes it", async () => {
 
 test("warning state and selection survive a chrome reload of the same session", async () => {
   const first = await createChromeHarness();
-  first.eventSource().listeners.get("layout-warnings")({
-    data: JSON.stringify({ warnings: [warningPayload(), warningPayload({ id: "w2" })] }),
-  });
+  first.sendLiveEvent("layout-warnings", { warnings: [warningPayload(), warningPayload({ id: "w2" })] });
   const [row] = first.warningRows();
   row.children[0].checked = true;
   row.children[0].dispatch("change");
@@ -1955,9 +1954,7 @@ test("warning state and selection survive a chrome reload of the same session", 
 
 test("warning state does not leak across review sessions", async () => {
   const first = await createChromeHarness();
-  first.eventSource().listeners.get("layout-warnings")({
-    data: JSON.stringify({ warnings: [warningPayload()] }),
-  });
+  first.sendLiveEvent("layout-warnings", { warnings: [warningPayload()] });
   const [row] = first.warningRows();
   row.children[0].checked = true;
   row.children[0].dispatch("change");
@@ -2099,7 +2096,7 @@ test("layout gate re-arms on reload and still reveals on the next completed pass
   chrome.runTimers(25);
   assert.equal(chrome.element("layoutGateOverlay").hidden, true);
 
-  chrome.eventSource().listeners.get("reload")();
+  chrome.sendLiveEvent("reload");
   assert.equal(chrome.element("layoutGateOverlay").hidden, false);
   assert.equal(chrome.element("body").classList.contains("layout-gate-active"), true);
 
@@ -2130,7 +2127,7 @@ test("a stale prior-document diagnostic cannot reveal the new gate or clear its 
 
   const oldToken = chrome.artifactLoadToken();
   chrome.runTimers(25);
-  chrome.eventSource().listeners.get("reload")();
+  chrome.sendLiveEvent("reload");
   await flushPromises();
   chrome.sendFrameMessage({
     artifact_load_token: oldToken,
@@ -2179,7 +2176,7 @@ test("a failed begin-load keeps the previous frame until a retry succeeds", asyn
     { ok: false, status: 503 },
     { ok: true, json: async () => ({ artifact_revision: 2, artifact_load_token: "retry-load" }) },
   );
-  chrome.eventSource().listeners.get("reload")();
+  chrome.sendLiveEvent("reload");
   await flushPromises();
   assert.equal(chrome.frame.src, previousSrc);
 
@@ -2207,7 +2204,7 @@ test("exhausted begin-load retries preserve the previous frame without waking th
   const previousSrc = chrome.frame.src;
   const previousToken = chrome.artifactLoadToken();
   beginLoadResponses.push({ ok: false, status: 503 }, { ok: false, status: 503 }, { ok: false, status: 503 });
-  chrome.eventSource().listeners.get("reload")();
+  chrome.sendLiveEvent("reload");
   await flushPromises();
   chrome.runTimers(100);
   await flushPromises();
@@ -2398,7 +2395,7 @@ test("a chrome told to reload after a server restart waits for the replacement t
     },
   });
 
-  chrome.eventSource().listeners.get("chrome-reload")();
+  chrome.sendLiveEvent("chrome-reload");
   for (let i = 0; i < 5; i += 1) {
     await flushPromises();
     chrome.runTimers(100);
@@ -2425,7 +2422,7 @@ test("a chrome whose replacement server never returns says so instead of reloadi
     },
   });
 
-  chrome.eventSource().listeners.get("chrome-reload")();
+  chrome.sendLiveEvent("chrome-reload");
   await flushPromises();
   chrome.advanceClock(61000);
   for (let i = 0; i < 3; i += 1) {
@@ -2456,7 +2453,7 @@ test("a chrome confirms the server is gone before saying it never came back", as
     },
   });
 
-  chrome.eventSource().listeners.get("chrome-reload")();
+  chrome.sendLiveEvent("chrome-reload");
   await flushPromises();
   // The tab wakes up past the deadline, by which time the replacement server is up.
   chrome.advanceClock(61000);
@@ -2484,7 +2481,7 @@ test("the not-running card reloads only once the server answers again", async ()
     },
   });
 
-  chrome.eventSource().listeners.get("chrome-reload")();
+  chrome.sendLiveEvent("chrome-reload");
   await flushPromises();
   chrome.advanceClock(61000);
   for (let i = 0; i < 3; i += 1) {
@@ -2524,7 +2521,7 @@ test("a chrome re-checks a stale healthy probe before reloading", async () => {
     },
   });
 
-  chrome.eventSource().listeners.get("chrome-reload")();
+  chrome.sendLiveEvent("chrome-reload");
   await flushPromises();
   // The first probe answered from the server that is on its way out; by the time this hidden
   // tab runs its next timer the deadline has passed and nothing is listening.
@@ -2553,7 +2550,7 @@ test("the not-running card survives a later successful artifact load", async () 
     },
   });
 
-  chrome.eventSource().listeners.get("chrome-reload")();
+  chrome.sendLiveEvent("chrome-reload");
   await flushPromises();
   chrome.advanceClock(61000);
   for (let i = 0; i < 3; i += 1) {
@@ -2565,7 +2562,7 @@ test("the not-running card survives a later successful artifact load", async () 
   // The replacement server binds and serves this artifact again. The page is still running the
   // pre-upgrade client, so the card the user was told to act on must stay up.
   healthy = true;
-  chrome.eventSource().listeners.get("reload")();
+  chrome.sendLiveEvent("reload");
   await flushPromises();
   await flushPromises();
 
@@ -2586,7 +2583,7 @@ test("the not-running card survives a later successful artifact load", async () 
   assert.equal(chrome.element("layoutGateOverlay").hidden, true);
   assert.equal(chrome.element("layoutGateTitle").textContent, "Showme is not running.");
 
-  chrome.eventSource().listeners.get("reload")();
+  chrome.sendLiveEvent("reload");
   await flushPromises();
   await flushPromises();
   assert.equal(chrome.element("layoutGateOverlay").hidden, false);
@@ -2605,7 +2602,7 @@ test("a sticky failure cannot outlive the layout gate timeout", async () => {
     },
   });
 
-  chrome.eventSource().listeners.get("chrome-reload")();
+  chrome.sendLiveEvent("chrome-reload");
   await flushPromises();
   chrome.advanceClock(61000);
   for (let i = 0; i < 3; i += 1) {
@@ -2633,7 +2630,7 @@ test("a no-gate sticky failure reveals by pass, manual bypass, or timeout", asyn
     });
 
     assert.equal(chrome.element("layoutGateOverlay").hidden, true);
-    chrome.eventSource().listeners.get("chrome-reload")();
+    chrome.sendLiveEvent("chrome-reload");
     await flushPromises();
     chrome.advanceClock(61000);
     for (let i = 0; i < 3; i += 1) {
@@ -2689,9 +2686,7 @@ test("a layout pass lost to a token race requests a fresh pass", async () => {
 });
 
 function sendChromeOutdated(chrome, reason) {
-  chrome.eventSource().listeners.get("chrome-outdated")({
-    data: JSON.stringify(reason === undefined ? {} : { reason }),
-  });
+  chrome.sendLiveEvent("chrome-outdated", reason === undefined ? {} : { reason });
 }
 
 test("an outdated chrome shows a dismissible banner and never reloads itself", async () => {
@@ -2837,7 +2832,7 @@ test("a restart wait whose port never answers still reaches the not-running card
     fetchImpl: health.fetchImpl,
   });
 
-  chrome.eventSource().listeners.get("chrome-reload")();
+  chrome.sendLiveEvent("chrome-reload");
   await flushPromises();
   chrome.runTimers(4000);
   await flushPromises();
@@ -2877,7 +2872,7 @@ test("a slow probe does not write its failure copy over a card that moved on", a
   await flushPromises();
 
   // The artifact loads while the probe is still out, so the gate is back on its checking card.
-  chrome.eventSource().listeners.get("reload")();
+  chrome.sendLiveEvent("reload");
   await flushPromises();
   await flushPromises();
   assert.match(String(chrome.element("layoutGateTitle").innerHTML), /Checking layout/);
@@ -2961,7 +2956,7 @@ test("an ordinary load failure cannot replace the not-running card", async () =>
     },
   });
 
-  chrome.eventSource().listeners.get("chrome-reload")();
+  chrome.sendLiveEvent("chrome-reload");
   await flushPromises();
   chrome.advanceClock(61000);
   for (let i = 0; i < 3; i += 1) {
@@ -2971,7 +2966,7 @@ test("an ordinary load failure cannot replace the not-running card", async () =>
   assert.equal(chrome.element("layoutGateTitle").textContent, "Showme is not running.");
 
   // The replacement binds late; a live reload then fails its begin-loads for the whole backoff.
-  chrome.eventSource().listeners.get("reload")();
+  chrome.sendLiveEvent("reload");
   await exhaustOneBeginLoadAttempt(chrome);
   for (const delay of [1000, 3000, 8000, 20000]) {
     chrome.runTimers(delay);
@@ -2984,7 +2979,7 @@ test("an ordinary load failure cannot replace the not-running card", async () =>
 
 // Drives one live-reload, which the harness answers with a fresh artifact revision and token.
 async function loadNextArtifactRevision(chrome) {
-  chrome.eventSource().listeners.get("reload")();
+  chrome.sendLiveEvent("reload");
   await flushPromises();
   await flushPromises();
   chrome.frame.dispatch("load");
@@ -3078,7 +3073,7 @@ test("a probe that never answers leaves the not-running card's title and body ag
     fetchImpl: health.fetchImpl,
   });
 
-  chrome.eventSource().listeners.get("chrome-reload")({ data: JSON.stringify({ reason: "upgrade" }) });
+  chrome.sendLiveEvent("chrome-reload", { reason: "upgrade" });
   await flushPromises();
   chrome.runTimers(4000);
   await flushPromises();
@@ -3121,14 +3116,12 @@ test("a retired draft stays at the end of the conversation across a chat sync", 
   const note = retiredDraftNotes(chrome)[0];
   assert.ok(note);
 
-  chrome.eventSource().listeners.get("chat-sync")({
-    data: JSON.stringify({
-      chat: [
-        { role: "user", text: "first" },
-        { role: "agent", text: "second" },
-        { role: "user", text: "third" },
-      ],
-    }),
+  chrome.sendLiveEvent("chat-sync", {
+    chat: [
+      { role: "user", text: "first" },
+      { role: "agent", text: "second" },
+      { role: "user", text: "third" },
+    ],
   });
   await flushPromises();
 
@@ -3279,9 +3272,7 @@ async function restartWithUnsentDraft(reason) {
   });
   await flushPromises();
 
-  chrome.eventSource().listeners.get("chrome-reload")({
-    data: JSON.stringify(reason === undefined ? {} : { reason }),
-  });
+  chrome.sendLiveEvent("chrome-reload", reason === undefined ? {} : { reason });
   await flushPromises();
   chrome.runTimers(100);
   await flushPromises();
@@ -3398,7 +3389,7 @@ test("a current load token accepts artifact messages before the frame load event
     },
   });
 
-  chrome.eventSource().listeners.get("reload")();
+  chrome.sendLiveEvent("reload");
   await flushPromises();
   const currentToken = chrome.artifactLoadToken();
   chrome.sendFrameMessage({
@@ -3429,7 +3420,7 @@ test("a pre-load diagnostic silences the probe even while its response is delaye
     },
   });
 
-  chrome.eventSource().listeners.get("reload")();
+  chrome.sendLiveEvent("reload");
   await flushPromises();
   chrome.sendFrameMessage({
     artifact_load_token: chrome.artifactLoadToken(),
@@ -3461,7 +3452,7 @@ test("stale artifact messages are ignored until the current frame load", async (
   });
 
   const oldToken = chrome.artifactLoadToken();
-  chrome.eventSource().listeners.get("reload")();
+  chrome.sendLiveEvent("reload");
   await flushPromises();
   chrome.sendFrameMessage({
     artifact_load_token: oldToken,
@@ -3563,7 +3554,7 @@ test("a stale artifact probe cannot report failure after a reload", async () => 
     1,
   );
 
-  chrome.eventSource().listeners.get("reload")();
+  chrome.sendLiveEvent("reload");
   await flushPromises();
   assert.ok(releaseProbe);
   releaseProbe();
@@ -3625,7 +3616,7 @@ test("layout gate manual override stays bypassed on reload", async () => {
   const chrome = await createChromeHarness();
 
   chrome.element("layoutGateAction").onclick();
-  chrome.eventSource().listeners.get("reload")();
+  chrome.sendLiveEvent("reload");
 
   assert.equal(chrome.element("layoutGateOverlay").hidden, true);
   assert.equal(chrome.element("body").classList.contains("layout-gate-active"), false);
@@ -3704,7 +3695,7 @@ test("chrome client sends queued prompts while the agent is working", async () =
     },
   });
 
-  chrome.eventSource().listeners.get("agent-presence")({ data: JSON.stringify({ state: "working" }) });
+  chrome.sendLiveEvent("agent-presence", { state: "working" });
   chrome.sendFrameMessage({
     type: "showme:queuePrompt",
     prompt: { prompt: "Follow up", selector: "button#follow-up", tag: "choice", text: "Follow up" },
@@ -3739,7 +3730,7 @@ test("a send acknowledgement does not finish the round before late feedback deli
   const workingBubbles = () =>
     chrome.element("chatLog").children.filter((child) => String(child.className).includes("agent-working"));
 
-  chrome.eventSource().listeners.get("agent-presence")({ data: JSON.stringify({ state: "listening" }) });
+  chrome.sendLiveEvent("agent-presence", { state: "listening" });
   chrome.sendFrameMessage({
     type: "showme:queuePrompt",
     prompt: { prompt: "Late feedback matters", selector: "h1", tag: "message", text: "Late feedback matters" },
@@ -3757,7 +3748,7 @@ test("a send acknowledgement does not finish the round before late feedback deli
   // A 200 from /prompts is only an acknowledgement. The poll's later delivery event is the
   // terminal signal that moves the chrome into the agent-working state.
   assert.equal(workingBubbles().length, 0);
-  chrome.eventSource().listeners.get("agent-presence")({ data: JSON.stringify({ state: "working" }) });
+  chrome.sendLiveEvent("agent-presence", { state: "working" });
   assert.equal(workingBubbles().length, 1);
 });
 
@@ -3769,7 +3760,7 @@ test("send controls stay enabled while the agent works and lock only once the se
   assert.equal(chrome.element("send").disabled, false);
   assert.equal(chrome.element("sendAndEnd").disabled, false);
 
-  chrome.eventSource().listeners.get("agent-presence")({ data: JSON.stringify({ state: "working" }) });
+  chrome.sendLiveEvent("agent-presence", { state: "working" });
   assert.equal(chrome.element("send").disabled, false);
   assert.equal(chrome.element("sendAndEnd").disabled, false);
 
@@ -3895,7 +3886,7 @@ test("chrome goes read-only when the server forwards an ended SSE event (#171)",
   assert.equal(chrome.element("panelScroll").inert, false);
   assert.equal(chrome.element("chatComposer").inert, false);
 
-  chrome.eventSource().listeners.get("ended")({ data: JSON.stringify({ ended_by: "agent" }) });
+  chrome.sendLiveEvent("ended", { ended_by: "agent" });
 
   assert.equal(chrome.element("chatInput").disabled, true);
   assert.equal(chrome.element("annotation").disabled, true);
@@ -4320,7 +4311,7 @@ test("server restart flushes an authenticated inline whiteboard before reloading
   });
   const inline = await initializeInlineWhiteboard(chrome);
 
-  const restart = chrome.eventSource().listeners.get("chrome-reload")();
+  const restart = chrome.sendLiveEvent("chrome-reload");
   await flushPromises();
   chrome.runTimers(100);
   await flushPromises();
@@ -4370,7 +4361,7 @@ test("server restart flushes an authenticated overlay before reloading", async (
   await flushPromises();
   await flushPromises();
 
-  const restart = chrome.eventSource().listeners.get("chrome-reload")();
+  const restart = chrome.sendLiveEvent("chrome-reload");
   await flushPromises();
   chrome.runTimers(100);
   await flushPromises();
@@ -4405,7 +4396,7 @@ test("server restart bounds the wait for a whiteboard flush", async () => {
   });
   const inline = await initializeInlineWhiteboard(chrome);
 
-  const restart = chrome.eventSource().listeners.get("chrome-reload")();
+  const restart = chrome.sendLiveEvent("chrome-reload");
   await flushPromises();
   chrome.runTimers(100);
   await flushPromises();
@@ -4993,14 +4984,14 @@ test("the dock summarizes what the user should know while the sheet is down", as
 
   assert.equal(sheetState(chrome).summary, "Agent not listening");
 
-  chrome.eventSource().listeners.get("agent-presence")({ data: JSON.stringify({ state: "listening" }) });
+  chrome.sendLiveEvent("agent-presence", { state: "listening" });
   assert.equal(sheetState(chrome).summary, "Agent listening");
 
-  chrome.eventSource().listeners.get("agent-presence")({ data: JSON.stringify({ state: "working" }) });
+  chrome.sendLiveEvent("agent-presence", { state: "working" });
   assert.equal(sheetState(chrome).summary, "Agent is working…");
 
   // A reply that lands behind the artifact is previewed on the dock until the sheet comes up.
-  chrome.eventSource().listeners.get("agent-reply")({ data: JSON.stringify({ text: "Renamed the payment step." }) });
+  chrome.sendLiveEvent("agent-reply", { text: "Renamed the payment step." });
   let state = sheetState(chrome);
   assert.equal(state.summary, "Renamed the payment step.");
   assert.match(state.summaryClass, /is-unread/);
@@ -5035,7 +5026,7 @@ test("the dock summarizes what the user should know while the sheet is down", as
   assert.doesNotMatch(sheetState(chrome).summaryClass, /is-unread/);
 
   // A reply that arrives while the sheet is up was seen, so lowering it previews nothing.
-  chrome.eventSource().listeners.get("agent-reply")({ data: JSON.stringify({ text: "Done." }) });
+  chrome.sendLiveEvent("agent-reply", { text: "Done." });
   chrome.element("panelHead").dispatch("click", {});
   assert.equal(sheetState(chrome).summary, "Agent is working…");
 });
@@ -5115,4 +5106,50 @@ test("crossing the breakpoint in either direction leaves no sheet state behind",
   assert.equal(state.scrollInert, true);
   assert.equal(chrome.focusLog.at(-1), "panelToggle");
   assert.equal(chrome.storage.has("showme:sheet-open:abc"), false);
+});
+
+test("live updates use a WebSocket and hold no ordinary HTTP connection open", async () => {
+  const chrome = await createChromeHarness();
+
+  assert.deepEqual(
+    chrome.liveSockets.map((socket) => socket.url),
+    ["ws://127.0.0.1:4387/events/abc"],
+  );
+  assert.equal(chrome.eventStreams.length, 0);
+});
+
+test("a dropped live socket reconnects by itself and backs off while the server is away", async () => {
+  const chrome = await createChromeHarness();
+  const latest = () => chrome.liveSockets.at(-1).listeners;
+  latest().get("open")();
+
+  latest().get("close")();
+  assert.equal(chrome.liveSockets.length, 1, "it waits before trying again");
+  chrome.runTimers(500);
+  assert.equal(chrome.liveSockets.length, 2);
+  latest().get("close")();
+  chrome.runTimers(1000);
+  assert.equal(chrome.liveSockets.length, 3);
+
+  latest().get("open")();
+  latest().get("close")();
+  chrome.runTimers(500);
+  assert.equal(chrome.liveSockets.length, 4, "a successful connection resets the backoff");
+  assert.equal(chrome.eventStreams.length, 0);
+
+  chrome.sendLiveEvent("agent-reply", { text: "Still here." });
+  assert.match(JSON.stringify(chrome.element("chatLog").children.map((child) => child.innerHTML)), /Still here\./);
+});
+
+test("a page that cannot open a WebSocket at all falls back to the event stream", async () => {
+  const chrome = await createChromeHarness();
+  chrome.liveSockets[0].listeners.get("close")();
+
+  assert.equal(chrome.liveSockets.length, 1);
+  assert.deepEqual(
+    chrome.eventStreams.map((stream) => stream.url),
+    ["/events/abc"],
+  );
+  chrome.eventStreams[0].listeners.get("agent-reply")({ data: JSON.stringify({ text: "Via the stream." }) });
+  assert.match(JSON.stringify(chrome.element("chatLog").children.map((child) => child.innerHTML)), /Via the stream\./);
 });

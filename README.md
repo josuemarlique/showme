@@ -382,6 +382,8 @@ Only the GitHub Copilot CLI hook calls `showme` by name, so that one does need t
   In-flight `showme poll` commands end with an interrupted-poll error and are safe to re-run.
   Queued feedback is never lost, and annotation text you have typed but not queued yet survives the reload as described under **Live reload**.
   A page waits for the replacement rather than reloading into a port nothing is listening on, and tells you to restart Showme if it never returns.
+- **Many reviews at once** - Each open review page gets its live updates over a WebSocket (a connection type browsers count separately from ordinary page loads), so you can keep dozens of reviews open side by side.
+  A page that cannot open one falls back to an ordinary event stream, and browsers allow only six of those per address across all your tabs.
 - **Local-first state** - Session state stays under `~/.showme/` by default, or `SHOWME_STATE_DIR` when set.
 - **Diagnostic viewports** - `SHOWME_DIAGNOSTIC_VIEWPORTS` sets which viewport classes the layout-issue inbox tracks (`mobile`, `compact`, `desktop`; comma-separated, default all).
   Warnings whose class leaves the set are marked obsolete with an explicit reason instead of silently reading as fixed.
@@ -395,7 +397,9 @@ Only the GitHub Copilot CLI hook calls `showme` by name, so that one does need t
 - **Allowed hosts** - To defend against DNS rebinding (a trick where a hostile web page points its own domain at your loopback port), the server rejects (`403`) any request whose `Host` header is missing or not one it answers to: loopback names, plus the concrete bind address and link host.
   If you configure a reverse proxy or another intentional hostname, list it in `SHOWME_ALLOWED_HOSTS` (whitespace-separated).
   Behind a reverse proxy, the forwarded `X-Forwarded-Host` is validated against the same list, so add the public hostname there and have the proxy send it together with `X-Forwarded-Proto`.
+  Have the proxy forward WebSocket upgrades for `/events/` too, or open reviews fall back to the six-per-browser limit described under **Many reviews at once**.
   Set `SHOWME_ALLOWED_HOSTS` to `*` to disable the check entirely, only when the server sits behind your own authentication or proxy.
+  Live-update WebSockets are accepted only from this server's own pages (`403` otherwise), because browsers let any website try to open one to your computer.
   Mutating routes also reject a present foreign `Origin` or `Referer` (`403`); header-less CLI control requests remain allowed where supported.
 - **Browser opening** - Set `SHOWME_NO_OPEN=1`, equivalent to `--no-open`, to create or resume a session without launching a browser window.
 

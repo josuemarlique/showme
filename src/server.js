@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 
 import chokidar from "chokidar";
 import express from "express";
+import { WebSocketServer } from "ws";
 
 import {
   classifySevereTextOverflow,
@@ -224,7 +225,12 @@ export function isValidWhiteboardChannelToken(token, secret, sessionKey, now = D
   return actualBuffer.length === expectedBuffer.length && crypto.timingSafeEqual(actualBuffer, expectedBuffer);
 }
 
-// A detached server should not live forever. When no browser chrome (SSE) and no agent poll
+// The page never sends anything over its live-update socket, so anything sizeable is not our page.
+const LIVE_SOCKET_MAX_PAYLOAD_BYTES = 1024;
+// How long shutdown waits for a page to answer the close before cutting its socket.
+const LIVE_SOCKET_CLOSE_GRACE_MS = 250;
+
+// A detached server should not live forever. When no browser chrome and no agent poll
 // are connected for this long, the server shuts itself down so it stops dangling. The next
 // `showme <file>` invocation re-spawns a fresh server and adopts resumable sessions from
 // state.json. Browser-ended sessions still require the explicit --reopen opt-in. Set
@@ -266,12 +272,16 @@ export async function serve({
   const app = express();
   const store = new SessionStore(stateFile);
   const events = new EventEmitter();
+  // Every open page and waiting poll subscribes here, so the count tracks how many reviews are
+  // open, not a leak. Node's default warning at ten would be noise in server.log.
+  events.setMaxListeners(0);
   const watchers = new Map();
   const activePolls = new Map();
   const deliveredFeedback = new Set();
   // Keyed by session so a version-driven shutdown can reload the one chrome whose artifact is
   // being reopened and leave every other open review page on screen.
-  const sseClients = new Map();
+  const liveClients = new Map();
+  const liveSockets = new WebSocketServer({ noServer: true, maxPayload: LIVE_SOCKET_MAX_PAYLOAD_BYTES });
   const whiteboardChannelSecret = crypto.randomBytes(32);
   // Sessions with at least one warning the user queued that has not been re-checked yet.
   const outstandingRepairBatches = new Set();
@@ -681,7 +691,7 @@ export async function serve({
       }
       // The session was already ended by someone else before this batch arrived - no agent will
       // ever poll it again, so a 200 here would be a lie. Nothing was persisted; the chrome keeps
-      // its queue and goes read-only itself in case it missed the SSE `ended` event.
+      // its queue and goes read-only itself in case it missed the live `ended` event.
       if (result.ended) {
         res.status(409).json({ status: "ended", error: "session already ended", ended_by: result.ended_by });
         return;
@@ -1033,83 +1043,119 @@ export async function serve({
     }
   });
 
+  // Subscribes one open review page to its session, whichever transport carries it, and returns
+  // the matching unsubscribe. `client` is `{ send(event, data), end(), isGone() }`.
+  function attachLiveClient(key, client) {
+    liveClients.set(client, key);
+    refreshIdleTimer();
+    const forward = (event, toData) => (eventKey, value) => {
+      if (eventKey === key) client.send(event, toData(value));
+    };
+    const listeners = {
+      reload: forward("reload", () => ({})),
+      "agent-reply": forward("agent-reply", (text) => ({ text })),
+      "agent-presence": forward("agent-presence", (state) => ({ state })),
+      // Warning-inbox state lives on the server, so every attached chrome - including one that
+      // just reconnected after a browser refresh - converges on the same list.
+      "layout-warnings": forward("layout-warnings", (warnings) => ({ warnings })),
+      // A session end (`showme end` or the browser's own End/Send & End) must reach every
+      // attached chrome, not just a poll waiter - otherwise a tab left open keeps accepting Sends
+      // nobody will ever poll (#171).
+      ended: forward("ended", (endedBy) => ({ ended_by: endedBy || null })),
+    };
+    for (const [event, listener] of Object.entries(listeners)) events.on(event, listener);
+    let detached = false;
+    return () => {
+      if (detached) return;
+      detached = true;
+      liveClients.delete(client);
+      for (const [event, listener] of Object.entries(listeners)) events.off(event, listener);
+      refreshIdleTimer();
+    };
+  }
+
+  // Call only AFTER attachLiveClient: an end that lands during this read would otherwise fire
+  // "ended" while nothing is listening yet, and this page would never learn of it (#171).
+  async function sendLiveSnapshot(key, client) {
+    const session = await store.findByKey(key);
+    if (client.isGone()) return;
+    client.send("chat-sync", { chat: session?.chat || [] });
+    client.send("agent-presence", { state: computePresence(key, activePolls, deliveredFeedback) });
+    // A connection that attaches (or reconnects) to a session already ended - including one
+    // that misses the live "ended" event entirely by connecting after it fired - still needs to
+    // learn that on its own; `markSessionEnded()` is idempotent, so a duplicate is harmless.
+    if (session?.status === "ended") client.send("ended", { ended_by: session.ended_by || null });
+  }
+
+  // Live updates travel over a WebSocket because browsers allow only six ordinary HTTP
+  // connections to one address, shared by every tab: an event stream holds one per open review,
+  // so the seventh review never loaded.
+  //
+  // Express never sees an upgrade, so none of the middleware above protects this path, and a
+  // browser lets ANY site open a WebSocket to loopback and read the replies - there is no
+  // cross-origin read block like the one covering fetch and EventSource. The Host allowlist and
+  // the same-origin check here are therefore the only things keeping a session's chat private.
+  function handleLiveUpgrade(req, socket, head) {
+    socket.on("error", () => socket.destroy());
+    if (
+      (!allowAnyHostname &&
+        !isAllowedRequestHost(
+          { host: req.headers.host, forwardedHost: req.headers["x-forwarded-host"] },
+          allowedHostnames,
+        )) ||
+      !isSameOriginRequest(req, allowedHostnames, allowAnyHostname)
+    ) {
+      logEvent?.(`rejected live-update socket host=${req.headers.host ?? ""} origin=${req.headers.origin ?? ""}`);
+      refuseUpgrade(socket, "403 Forbidden");
+      return;
+    }
+    const key = /^\/events\/([\w-]+)(?:\?.*)?$/.exec(req.url || "")?.[1];
+    if (!key) {
+      refuseUpgrade(socket, "404 Not Found");
+      return;
+    }
+    if (shuttingDown) {
+      refuseUpgrade(socket, "503 Service Unavailable");
+      return;
+    }
+    liveSockets.handleUpgrade(req, socket, head, (webSocket) => {
+      const client = {
+        send(event, data) {
+          if (!client.isGone()) webSocket.send(JSON.stringify({ event, data }));
+        },
+        end: () => webSocket.close(1001),
+        isGone: () => webSocket.readyState !== webSocket.OPEN,
+      };
+      webSocket.on("close", attachLiveClient(key, client));
+      // `close` always follows `error`; without a listener the error itself would be thrown.
+      webSocket.on("error", () => {});
+      sendLiveSnapshot(key, client).catch((error) => {
+        logEvent?.(`live-update snapshot failed key=${key}: ${error instanceof Error ? error.message : error}`);
+        webSocket.close(1011);
+      });
+    });
+  }
+
+  // The same updates as an event stream, for a page that cannot use the WebSocket: one still
+  // running the client an older server sent it, or one behind a proxy that refuses upgrades.
   app.get("/events/:key", async (req, res, next) => {
-    let cleanup = () => {};
+    let detach = () => {};
     try {
       res.writeHead(200, {
         "content-type": "text/event-stream",
         "cache-control": "no-cache",
         connection: "keep-alive",
       });
-      sseClients.set(res, String(req.params.key || ""));
-      refreshIdleTimer();
-      const sendReload = (key) => {
-        if (key === req.params.key) {
-          res.write("event: reload\ndata: {}\n\n");
-        }
+      const client = {
+        send: (event, data) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`),
+        end: () => res.end(),
+        isGone: () => req.destroyed || res.writableEnded,
       };
-      const sendAgentReply = (key, text) => {
-        if (key === req.params.key) {
-          res.write(`event: agent-reply\ndata: ${JSON.stringify({ text })}\n\n`);
-        }
-      };
-      const sendPresence = (key, state) => {
-        if (key === req.params.key) {
-          res.write(`event: agent-presence\ndata: ${JSON.stringify({ state })}\n\n`);
-        }
-      };
-      // Warning-inbox state lives on the server, so every attached chrome - including one that
-      // just reconnected after a browser refresh - converges on the same list.
-      const sendLayoutWarnings = (key, warnings) => {
-        if (key === req.params.key) {
-          res.write(`event: layout-warnings\ndata: ${JSON.stringify({ warnings })}\n\n`);
-        }
-      };
-      // A session end (`showme end` or the browser's own End/Send & End) must reach every
-      // attached chrome, not just a poll waiter - otherwise a tab left open keeps accepting Sends
-      // nobody will ever poll (#171).
-      const sendEnded = (key, endedBy) => {
-        if (key === req.params.key) {
-          res.write(`event: ended\ndata: ${JSON.stringify({ ended_by: endedBy || null })}\n\n`);
-        }
-      };
-      // Listeners must be registered BEFORE the read below: an end that lands during that await
-      // would otherwise fire "ended" while nothing here is listening yet, and this connection
-      // would never learn the session ended (#171).
-      events.on("reload", sendReload);
-      events.on("agent-reply", sendAgentReply);
-      events.on("agent-presence", sendPresence);
-      events.on("layout-warnings", sendLayoutWarnings);
-      events.on("ended", sendEnded);
-      let cleanedUp = false;
-      cleanup = () => {
-        if (cleanedUp) return;
-        cleanedUp = true;
-        req.off("close", cleanup);
-        sseClients.delete(res);
-        events.off("reload", sendReload);
-        events.off("agent-reply", sendAgentReply);
-        events.off("agent-presence", sendPresence);
-        events.off("layout-warnings", sendLayoutWarnings);
-        events.off("ended", sendEnded);
-        refreshIdleTimer();
-      };
-      req.once("close", cleanup);
-      const session = await store.findByKey(req.params.key);
-      if (req.destroyed || res.writableEnded) {
-        cleanup();
-        return;
-      }
-      res.write(`event: chat-sync\ndata: ${JSON.stringify({ chat: session?.chat || [] })}\n\n`);
-      res.write(
-        `event: agent-presence\ndata: ${JSON.stringify({ state: computePresence(req.params.key, activePolls, deliveredFeedback) })}\n\n`,
-      );
-      // A connection that attaches (or reconnects) to a session already ended - including one
-      // that misses the live "ended" event entirely by connecting after it fired - still needs to
-      // learn that on its own; `markSessionEnded()` is idempotent, so a duplicate is harmless.
-      if (session?.status === "ended") sendEnded(req.params.key, session.ended_by);
+      detach = attachLiveClient(req.params.key, client);
+      req.once("close", detach);
+      await sendLiveSnapshot(req.params.key, client);
     } catch (error) {
-      cleanup();
+      detach();
       next(error);
     }
   });
@@ -1451,6 +1497,7 @@ export async function serve({
   serverReady = true;
 
   let shuttingDown = false;
+  for (const httpServer of httpServers) httpServer.on("upgrade", handleLiveUpgrade);
   function shutdown(reloadKey = "", reason = "") {
     if (shuttingDown) return;
     shuttingDown = true;
@@ -1468,20 +1515,15 @@ export async function serve({
     // page the user is reading or writing in is exactly what this avoids.
     // Both events carry the same reason: the reloaded page can end up showing a line from it too,
     // and two pages describing one shutdown differently is how a false claim gets in.
-    const shutdownData = JSON.stringify({ reason });
-    for (const [res, clientKey] of sseClients) {
+    for (const [client, clientKey] of liveClients) {
       try {
-        if (reloadKey && clientKey === reloadKey) {
-          res.write(`event: chrome-reload\ndata: ${shutdownData}\n\n`);
-        } else {
-          res.write(`event: chrome-outdated\ndata: ${shutdownData}\n\n`);
-        }
-        res.end();
+        client.send(reloadKey && clientKey === reloadKey ? "chrome-reload" : "chrome-outdated", { reason });
+        client.end();
       } catch {
         // best effort
       }
     }
-    sseClients.clear();
+    liveClients.clear();
     for (const w of watchers.values()) {
       w.close().catch(() => {});
     }
@@ -1493,14 +1535,19 @@ export async function serve({
     };
     for (const httpServer of httpServers) {
       httpServer.close(closed);
-      // Force-close keep-alive sockets so SSE / long-polls don't keep us alive.
+      // Force-close keep-alive sockets so event streams / long-polls don't keep us alive.
       if (typeof httpServer.closeAllConnections === "function") {
         httpServer.closeAllConnections();
       }
     }
+    // closeAllConnections() does not reach upgraded sockets. Each was just asked to close, which a
+    // live page does at once; one that never answers must not hold this process open.
+    setTimeout(() => {
+      for (const webSocket of liveSockets.clients) webSocket.terminate();
+    }, LIVE_SOCKET_CLOSE_GRACE_MS).unref();
   }
 
-  // Idle self-shutdown: the timer only runs while nothing is connected. Any live SSE chrome or
+  // Idle self-shutdown: the timer only runs while nothing is connected. Any live chrome or
   // active long-poll cancels it; losing the last connection (re)arms it.
   let idleTimer = null;
   function refreshIdleTimer() {
@@ -1509,10 +1556,10 @@ export async function serve({
       idleTimer = null;
     }
     if (shuttingDown || idleTimeoutMs == null) return;
-    if (sseClients.size > 0 || activePolls.size > 0) return;
+    if (liveClients.size > 0 || activePolls.size > 0) return;
     idleTimer = setTimeout(() => {
       idleTimer = null;
-      if (!shuttingDown && sseClients.size === 0 && activePolls.size === 0) {
+      if (!shuttingDown && liveClients.size === 0 && activePolls.size === 0) {
         logEvent?.(`idle for ${idleTimeoutMs}ms with no connections, shutting down`);
         shutdown();
       }
@@ -1526,7 +1573,7 @@ export async function serve({
   // idle timer reap it once those connections drop. Best-effort: never let a read failure
   // block the end response.
   async function shutdownIfNoLiveSessions() {
-    if (sseClients.size > 0 || activePolls.size > 0) return;
+    if (liveClients.size > 0 || activePolls.size > 0) return;
     try {
       const sessions = await store.listSessions();
       if (sessions.every((session) => session.status === "ended")) {
@@ -1630,6 +1677,10 @@ function listenHttp(app, port, host) {
     // an all-interfaces wildcard listener.
     server.listen({ port, host });
   });
+}
+
+function refuseUpgrade(socket, status) {
+  socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
 }
 
 function wantsHtml(req) {
@@ -1792,9 +1843,11 @@ function isSameOriginRequest(req, allowedHostnames, allowAnyHostname = false) {
   const host = parseHostAuthority(req.headers.host);
   if (!host) return false;
 
-  let protocol = req.protocol;
+  // Read plain headers, not Express's req.get()/req.protocol: a WebSocket upgrade arrives as a bare
+  // Node request with neither. This server only ever listens on plain HTTP.
+  let protocol = "http";
   let authority = host;
-  const forwardedHost = String(req.get("x-forwarded-host") || "")
+  const forwardedHost = String(req.headers["x-forwarded-host"] || "")
     .split(",")
     .pop()
     .trim();
@@ -1806,7 +1859,7 @@ function isSameOriginRequest(req, allowedHostnames, allowAnyHostname = false) {
         (!allowedHostnames.has(host.hostname) || !allowedHostnames.has(forwardedAuthority.hostname)))
     )
       return false;
-    protocol = String(req.get("x-forwarded-proto") || req.protocol)
+    protocol = String(req.headers["x-forwarded-proto"] || protocol)
       .split(",")
       .pop()
       .trim()
@@ -1816,11 +1869,11 @@ function isSameOriginRequest(req, allowedHostnames, allowAnyHostname = false) {
   }
   const expectedOrigin = normalizeOrigin(`${protocol}://${authority.authority}`);
   if (!expectedOrigin) return false;
-  const origin = req.get("origin");
+  const origin = req.headers.origin;
   if (origin) {
     return normalizeOrigin(origin) === expectedOrigin;
   }
-  const referer = req.get("referer");
+  const referer = req.headers.referer;
   return Boolean(referer) && normalizeOrigin(referer) === expectedOrigin;
 }
 
@@ -2186,7 +2239,7 @@ export function createChromeHtml(
   const sessionJson = jsonScript({
     key: session.key,
     file: session.file,
-    // A page loaded (or reloaded) after the session already ended has no future SSE `ended`
+    // A page loaded (or reloaded) after the session already ended has no future live `ended`
     // event to wait for - it must start read-only instead of looking live until the user tries
     // to send and gets refused (#171).
     initialEnded: session.status === "ended",
